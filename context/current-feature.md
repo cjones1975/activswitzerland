@@ -2,7 +2,11 @@
 
 ## Feature
 
+MySwitzerland Attractions — Local Mirror (`context/features/mys-attractions-local-mirror-spec.md`)
+
 ## Status
+
+Implemented and tested, not committed or deployed
 
 ## Goals
 
@@ -2588,3 +2592,21 @@
 - Not covered: Explore Trips cover photos (`tripCoverImage.js` stores only the URL, so no credit available)
 - Finding: the local `MYS_DEV_KEY` was the same key as production's `MYS_KEY` in `infra/.env.prod`, so dev and prod shared one quota (local testing got `429 Limit Exceeded`). Swapped the two values in local `backend/config/.env` and `infra/.env`; production unchanged. Production may still be hitting the limit — check the new call log
 - Local dev setup: created `infra/.env` (gitignored) for `infra/docker-compose.yml`. Added `infra/docker-compose.dev-frontend.yml` to run `ng serve` in Docker (Docker Desktop doesn't support `--network host`); Node 24 is now installed in WSL via nvm, so plain `npx ng serve` also works with `docker compose up -d` for the backend. `angular.json`: `cli.analytics: false`
+
+### 2026-12-07 — MySwitzerland Attractions Local Mirror Specced
+
+- MySwitzerland replied: 1 req/s, bursts of 10, 1,000 requests/day per key, no higher quotas; advised caching the data server-side. The API key had been sent to them by email; rotating it is recommended
+- Attraction routes were already Redis-cached but the radius queries make nearly every key unique, so crawlers miss almost every time
+- Checked with `MYS_DEV_KEY` (44 calls): 147 pages of 50 across 5 languages (`hitsPerPage` max 50); local radius + season filtering of the full list reproduces live results exactly for Zermatt and Luzern; live order is by distance (≤5 m deviations); detail record = list record; `placeId` = `containedInPlace.identifier`
+- Decision: monthly refresh into Mongo (user: data changes rarely), retry nightly after a failed run, sync immediately when the collection is empty
+- Branch `feature/mys-attractions-local-mirror`; spec `context/features/mys-attractions-local-mirror-spec.md`
+
+### 2026-12-07 — MySwitzerland Attractions Local Mirror Implemented
+
+- New: `models/MysAttraction.js` (collection `mys_attractions`), `utils/attractionStore.js` (record → document, list/search/detail queries), `utils/attractionSync.js` (paced sync + hourly scheduler started from `server.js`), `scripts/syncAttractions.js` (manual run)
+- `controllers/myswitzerland.js`: `getAttractions`/`searchAttractions` read Mongo; `getAttraction` reads Mongo and falls back to a live call that it then stores. Season helpers moved to `attractionStore.js`
+- `routes/myswitzerland.js`: Redis cache removed from `/attractions` and `/searchattractions`, kept on `/attractions/:id`
+- `utils/myswitzerland.js`: AI `fetchAttractionsForPlace` reads Mongo
+- Additions to the spec found in testing: `rank` tie-break after `$geoNear` (same-spot attractions could repeat/skip across pages); retry window 20 h instead of 24 h; string-only query values
+- Verified in throwaway containers (results in the spec's Verification section). Dev key use today: ~192 requests
+- New env var: `MYS_SYNC_DISABLED=true` turns the scheduler off

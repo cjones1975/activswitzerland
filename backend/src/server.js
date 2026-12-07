@@ -8,6 +8,7 @@ import connectDB from './middleware/mongodb.js';
 import { connectRedis } from './middleware/redis.js';
 import { visitorContext } from './middleware/visitorContext.js';
 import { installMysCallLog } from './utils/mysCallLog.js';
+import { startAttractionSyncScheduler } from './utils/attractionSync.js';
 
 // Configure dotenv to load environment variables
 dotenv.config({ path: './config/.env' });
@@ -20,6 +21,8 @@ installMysCallLog();
 if (process.env.NODE_ENV !== 'test') {
     connectDB();
     connectRedis();
+    // Monthly local copy of MySwitzerland attractions — see utils/attractionSync.js.
+    startAttractionSyncScheduler();
 }
 
 // Import Routes

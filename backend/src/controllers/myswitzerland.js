@@ -2,6 +2,7 @@ import axios from 'axios';
 import ErrorResponse from '../utils/errorResponse.js';
 import asyncHandler from '../middleware/async.js';
 import { mysApiKey } from '../utils/mysApiKey.js';
+import { listAttractions, findAttraction, storeRecord } from '../utils/attractionStore.js';
 
 // MySwitzerland occasionally returns destinations/attractions with missing or
 // placeholder (0,0) coordinates. Anything depending on lat/lon downstream
@@ -52,22 +53,6 @@ const upstreamStatus = (error) => {
   if (status === undefined || status === 429 || status >= 500) return 503;
   return 500;
 };
-
-// Meteorological (calendar-month) seasons, Northern Hemisphere - matches
-// Switzerland. Attractions tagged with all four season values are available
-// year-round, so filtering on just the current one still surfaces them.
-const getCurrentSeason = (date = new Date()) => {
-  const month = date.getMonth(); // 0 = January
-  if (month === 11 || month <= 1) return 'winter';
-  if (month <= 4) return 'spring';
-  if (month <= 7) return 'summer';
-  return 'autumn';
-};
-
-// OR-combined: attractions tagged for the current season, plus Grand Tour
-// stops regardless of season - some Grand Tour attractions aren't tagged
-// with any season at all, so they'd otherwise be filtered out entirely.
-const seasonFacetParam = () => `&facet.filter=${encodeURIComponent(`[seasons:${getCurrentSeason()},geographicallocations:alonggrandtour]`)}`;
 
 // @desc    GET destinations
 // @route   GET /api/v1/destinations
@@ -193,14 +178,36 @@ export const searchDestinations = asyncHandler(async (req, res, next) => {
   }
 });
 
+// Query values go into Mongo filters for attractions; only plain strings are
+// accepted (a repeated parameter arrives as an array).
+const queryString = (value) => (typeof value === 'string' ? value : undefined);
+
+const attractionQuery = (query) => ({
+  lang: queryString(query.language) || 'en',
+  page: queryString(query.page),
+  hitsPerPage: queryString(query.hitsPerPage),
+  geoDist: queryString(query['geo.dist']),
+  placeId: queryString(query.placeId),
+  stripHtml: query.stripHtml === 'true',
+});
+
 // @desc    GET attraction by id
 // @route   GET /api/v1/attractions/:id
 // @access  Public
+// Served from the local copy (utils/attractionSync.js). Only an attraction added
+// since the last sync calls MySwitzerland, and is then stored locally.
 export const getAttraction = asyncHandler(async (req, res, next) => {
   const { id } = req.params;
+  const lang = queryString(req.query.language) || 'en';
+
+  const stored = await findAttraction(id, lang);
+  if (stored) {
+    return res.status(200).json({ success: true, data: { data: stored } });
+  }
+
   const config = {
     method: 'get',
-    url: `${process.env.MYS_ENDPOINT}/v1/attractions/${id}?lang=${req.query.language}&expand=true&striphtml=false`,
+    url: `${process.env.MYS_ENDPOINT}/v1/attractions/${encodeURIComponent(id)}?lang=${encodeURIComponent(lang)}&expand=true&striphtml=false`,
     headers: {
       'x-api-key': mysApiKey(),
       accept: 'application/json'
@@ -210,6 +217,10 @@ export const getAttraction = asyncHandler(async (req, res, next) => {
     const response = await axios(config);
     if (!response.data) {
       return next(new ErrorResponse(`No attraction data found for id ${id}`, 404));
+    }
+    if (response.data.data?.identifier) {
+      await storeRecord(response.data.data, lang, { syncRun: 'fallback' })
+        .catch((error) => console.error(`Storing attraction ${id} failed: ${error.message}`));
     }
     stripNonCompliantImagesFromResponse(response);
     res.status(200).json({ success: true, data: response.data });
@@ -222,62 +233,20 @@ export const getAttraction = asyncHandler(async (req, res, next) => {
 // @desc    GET attractions
 // @route   GET /api/v1/attractions
 // @access  Public
-export const getAttractions = asyncHandler(async (req, res, next) => {
-  const placeIdParam = req.query.placeId ? `&placeId=${encodeURIComponent(req.query.placeId)}` : '';
-  const geoDistParam = req.query['geo.dist'] ? `&geo.dist=${encodeURIComponent(req.query['geo.dist'])}` : '';
-  const config = {
-    method: 'get',
-    url: `${process.env.MYS_ENDPOINT}/v1/attractions/?lang=${req.query.language}&page=${req.query.page}&hitsPerPage=${req.query.hitsPerPage}${placeIdParam}${geoDistParam}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}${seasonFacetParam()}`,
-    headers: {
-      'x-api-key': mysApiKey(),
-      accept: 'application/json'
-    },
-  };
-  try {
-    let response = await axios(config);
-    if (!response.data) {
-      return next(new ErrorResponse(`No attraction data found`, 404));
-    }
-    stripInvalidGeo(response);
-    stripNonCompliantImagesFromResponse(response);
-    res.status(200).json({ success: true, data: response.data });
-  } catch (error) {
-    console.error(error);
-    next(
-      new ErrorResponse(`An error occurred during the request: ${error}`, upstreamStatus(error))
-    );
-  }
+// Served from the local copy, in MySwitzerland's response shape: geo.dist is a
+// radius search sorted by distance, filtered to the current season or the
+// Grand Tour, as the MySwitzerland query this replaces was.
+export const getAttractions = asyncHandler(async (req, res) => {
+  const data = await listAttractions(attractionQuery(req.query));
+  res.status(200).json({ success: true, data });
 });
 
 // @desc    GET searched attractions
 // @route   GET /api/v1/searchattractions
 // @access  Public
-export const searchAttractions = asyncHandler(async (req, res, next) => {
-  const placeIdParam = req.query.placeId ? `&placeId=${encodeURIComponent(req.query.placeId)}` : '';
-  const geoDistParam = req.query['geo.dist'] ? `&geo.dist=${encodeURIComponent(req.query['geo.dist'])}` : '';
-  const config = {
-    method: 'get',
-    url: `${process.env.MYS_ENDPOINT}/v1/attractions/?lang=${req.query.language}&page=${req.query.page}&query=${encodeURIComponent(req.query.search)}&hitsPerPage=${req.query.hitsPerPage}${placeIdParam}${geoDistParam}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}${seasonFacetParam()}`,
-    headers: {
-      'x-api-key': mysApiKey(),
-      accept: 'application/json'
-    },
-  };
-  try {
-    let response = await axios(config);
-    if (!response.data) {
-      return next(new ErrorResponse(`No attraction data found`, 404));
-    }
-    stripInvalidGeo(response);
-    stripNonCompliantImagesFromResponse(response);
-    res.status(200).json({ success: true, data: response.data });
-  } catch (error) {
-    console.error(error);
-    next(
-      new ErrorResponse(`An error occurred during the request: ${error}`, upstreamStatus(error))
-    );
-  }
+// Served from the local copy using MongoDB text search, so ranking can differ
+// slightly from MySwitzerland's own search.
+export const searchAttractions = asyncHandler(async (req, res) => {
+  const data = await listAttractions({ ...attractionQuery(req.query), search: queryString(req.query.search) });
+  res.status(200).json({ success: true, data });
 });
-
-
-
