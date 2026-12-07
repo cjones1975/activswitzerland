@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { mysApiKey } from './mysApiKey.js';
+import { listAttractions } from './attractionStore.js';
 
 // Standalone, tool-appropriate MySwitzerland calls for the AI chat agent — deliberately not a
 // refactor of controllers/myswitzerland.js's existing endpoints (those pass through page/
@@ -47,12 +48,13 @@ export async function fetchDestinationById(id, lang = 'en') {
 }
 
 // Full raw attraction records (same shape frontend/src/app/models/attraction.ts's `Attraction`
-// expects) — trimmed down for the model's own reading in aiTools.js's summarizeForModel, not here,
-// so the untrimmed result stays available if a future card needs to open the real attraction-detail
-// drawer.
+// expects), from the local copy (utils/attractionSync.js) rather than MySwitzerland, so the
+// AI tool uses no API quota. Trimmed for the model in aiTools.js's summarizeForModel, not here,
+// so the untrimmed result stays available if a future card needs to open the real
+// attraction-detail drawer. Like the live call it replaces, no season filter.
 export async function fetchAttractionsForPlace(placeId, lang = 'en') {
-  const response = await axios(mysConfig('/v1/attractions/', {
-    lang, placeId, hitsPerPage: 8, expand: true, striphtml: true,
-  }));
-  return (response.data?.data ?? []).filter(hasValidGeo);
+  const { data } = await listAttractions({
+    lang, placeId, hitsPerPage: 8, seasonal: false, stripHtml: true,
+  });
+  return data;
 }
