@@ -2,11 +2,11 @@
 
 ## Feature
 
-MySwitzerland Attractions — Local Mirror (`context/features/mys-attractions-local-mirror-spec.md`)
+MySwitzerland Destinations — Local Mirror (`context/features/mys-destinations-local-mirror-spec.md`)
 
 ## Status
 
-Implemented and tested, not committed or deployed
+Specced, not implemented
 
 ## Goals
 
@@ -2610,3 +2610,18 @@ Implemented and tested, not committed or deployed
 - Additions to the spec found in testing: `rank` tie-break after `$geoNear` (same-spot attractions could repeat/skip across pages); retry window 20 h instead of 24 h; string-only query values
 - Verified in throwaway containers (results in the spec's Verification section). Dev key use today: ~192 requests
 - New env var: `MYS_SYNC_DISABLED=true` turns the scheduler off
+
+### 2026-12-09 — Attractions Mirror Deployed; robots.txt Blocks SEO Crawlers
+
+- Attractions mirror deployed (prod temporarily on the dev key because the prod key was rate-limited); first sync stored all 5 languages, 147 requests, no errors. Call log afterwards: 0 visitor attraction calls
+- Call log, first 35 min after deploy: 36 non-sync calls, all destinations, almost all AhrefsBot (19), SemrushBot (12) and bingbot (2). nginx log agrees: those two bots were ~40% of requests
+- `generate-sitemap.mjs`: `robots.txt` now has `Disallow: /` groups for AhrefsBot and SemrushBot (commit `49ce64b`). Cloudflare: existing challenge rule skips verified bots (`not cf.client.bot`), which includes both, so a separate Block rule on their user agents is needed (dashboard, done by the owner)
+
+### 2026-12-09 — MySwitzerland Destinations Local Mirror Specced
+
+- Branch `feature/mys-destinations-local-mirror`; spec `context/features/mys-destinations-local-mirror-spec.md`
+- Live probes (11 requests, dev key): 408 pages of 50 across 5 languages (en 4,076 … es 3,999), page cap 50, list order is neither alphabetical nor by distance (stored as `rank`), detail record = list record, 4 of 50 records lack geo
+- Found: the sitemap generator asks for 100 per page (cap is 50) and stops after 20 pages, so it lists the first ~1,000 destinations in arbitrary order. Content check: of 3,885 `en` destinations with geo only 583 have a description (median: none). Decision: the sitemap lists only destinations with a description of 200+ characters, per language (~2,800 URLs instead of ~5,000), not all ~20,000
+- Design adds, beyond the attractions mirror: resumable runs, rate-limit backoff, one resource synced per night, and a live fallback while a language has no stored data (also added to attractions)
+- Full `en` list captured with the dev key (92 + 1 requests): local facet filtering equals live for cities (28) and parks (14), same order. Mountains differ by one: `top=false` hides 3 `topDestination` records from the unfiltered list but not from facet queries, so the sync fetches without `top`
+- Weighted Mongo text search prototyped on the captured list: top result matches live for 4 of 5 name queries; two gaps drive the design (multi-word queries must AND the words; names in other languages like "Luzern" need a `nameKey` lookup across languages for the AI tool)
