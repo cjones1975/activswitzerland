@@ -109,7 +109,14 @@ function buildRobots() {
   // instead of relying on non-standard wildcard support.
   const disallowPaths = ['/trip-planner', '/auth'];
   const disallowLines = SUPPORTED_LANGS.flatMap(lang => disallowPaths.map(p => `Disallow: /${lang}${p}`));
+  // SEO-tool crawlers (backlink/keyword databases) send no visitors, and each
+  // page they fetch can cost a MySwitzerland API call on a cold cache. A
+  // bot follows only its own group, so these are blocked outright while every
+  // other agent falls through to the `*` group below.
+  const blockedBots = ['AhrefsBot', 'SemrushBot'];
+  const blockLines = blockedBots.flatMap(bot => [`User-agent: ${bot}`, 'Disallow: /', '']);
   return [
+    ...blockLines,
     'User-agent: *',
     'Allow: /',
     ...disallowLines,
