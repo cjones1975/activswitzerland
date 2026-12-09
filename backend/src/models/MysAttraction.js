@@ -1,7 +1,7 @@
 import mongoose from 'mongoose';
 
 // Local copy of MySwitzerland's attractions, one document per attraction per
-// language, refreshed monthly by utils/attractionSync.js. The attraction
+// language, refreshed monthly by utils/mirrorSync.js. The attraction
 // endpoints and the AI tools read from here instead of calling MySwitzerland,
 // so visitor and crawler traffic uses no API quota.
 // See context/features/mys-attractions-local-mirror-spec.md.

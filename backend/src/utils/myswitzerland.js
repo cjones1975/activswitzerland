@@ -1,6 +1,11 @@
 import axios from 'axios';
 import { mysApiKey } from './mysApiKey.js';
 import { listAttractions } from './attractionStore.js';
+import { lookupDestinationsByName, findDestination, presentDestination } from './destinationStore.js';
+import { isMirrored, stripTags } from './mysCommon.js';
+
+// Whether the local copy of a resource is ready; a database error counts as "not yet".
+const mirrored = (resourceId) => isMirrored(resourceId).catch(() => false);
 
 // Standalone, tool-appropriate MySwitzerland calls for the AI chat agent — deliberately not a
 // refactor of controllers/myswitzerland.js's existing endpoints (those pass through page/
@@ -29,8 +34,16 @@ function mysConfig(path, params) {
 
 // Resolves a free-text place name ("Zermatt") to the handful of best-matching destinations,
 // each carrying id + geo — the AI's linchpin call, since every other tool needs coordinates or
-// an id, not a name.
+// an id, not a name. Answered from the local copy once it exists: the name may be in any
+// language ("Luzern", "Zürich"); results are the records in `lang`. Without a local copy
+// it falls back to MySwitzerland's own search.
 export async function searchDestinationsByName(query, lang = 'en') {
+  if (await mirrored('destinations')) {
+    const records = await lookupDestinationsByName(query, { lang, limit: 5 });
+    return records.map(d => ({
+      id: d.identifier, name: d.name, geo: d.geo, abstract: stripTags(d.abstract),
+    }));
+  }
   const response = await axios(mysConfig('/v1/destinations/', {
     lang, query, hitsPerPage: 5, expand: true, striphtml: true,
   }));
@@ -41,6 +54,10 @@ export async function searchDestinationsByName(query, lang = 'en') {
 }
 
 export async function fetchDestinationById(id, lang = 'en') {
+  if (await mirrored('destinations')) {
+    const stored = await findDestination(id, lang);
+    if (stored) return presentDestination(stored, true);
+  }
   const response = await axios(mysConfig(`/v1/destinations/${id}`, {
     lang, expand: true, striphtml: true,
   }));
@@ -48,7 +65,7 @@ export async function fetchDestinationById(id, lang = 'en') {
 }
 
 // Full raw attraction records (same shape frontend/src/app/models/attraction.ts's `Attraction`
-// expects), from the local copy (utils/attractionSync.js) rather than MySwitzerland, so the
+// expects), from the local copy (utils/mirrorSync.js) rather than MySwitzerland, so the
 // AI tool uses no API quota. Trimmed for the model in aiTools.js's summarizeForModel, not here,
 // so the untrimmed result stays available if a future card needs to open the real
 // attraction-detail drawer. Like the live call it replaces, no season filter.

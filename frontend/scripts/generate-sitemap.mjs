@@ -4,8 +4,10 @@
 // both come from one SITE_URL env var and can never ship with a placeholder
 // domain. Destination pages are SSR'd per request rather than prerendered
 // (see app.routes.server.ts's comment), so this is the only build step that
-// still needs the full destination list — purely to enumerate sitemap URLs,
-// unrelated to rendering. Kept as its own fetch rather than importing from
+// still needs the destination list — purely to enumerate sitemap URLs,
+// unrelated to rendering. Only destinations with a description are listed, per
+// language: most of MySwitzerland's ~4,000 destinations are a name and a point,
+// thin pages that aren't worth promoting to crawlers. Kept as its own fetch rather than importing from
 // app code since this script runs outside Angular's build/TS pipeline
 // entirely — SUPPORTED_LANGS is duplicated from shared/services/lang.ts for
 // the same reason.
@@ -15,8 +17,10 @@ import { join } from 'node:path';
 const SUPPORTED_LANGS = ['en', 'de', 'fr', 'it', 'es'];
 const SITE_URL = (process.env.SITE_URL ?? 'https://www.activswitzerland.com').replace(/\/$/, '');
 const API_URL = process.env.SSR_API_URL ?? 'http://localhost:3000';
-const HITS_PER_PAGE = Number(process.env.SITEMAP_HITS_PER_PAGE ?? 100);
+// Safety cap on paged fetches (public trips): 20 pages of 50.
 const MAX_PAGES = 20;
+// Minimum description length (characters) for a destination to be listed.
+const MIN_DESCRIPTION = Number(process.env.SITEMAP_MIN_DESCRIPTION ?? 200);
 const OUT_DIR = join(import.meta.dirname, '..', 'dist', 'frontend', 'browser');
 
 async function getTripSlugs() {
@@ -47,38 +51,31 @@ async function getTripSlugs() {
   return slugs;
 }
 
-async function getDestinationIds() {
-  const ids = new Set();
-
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const url = `${API_URL}/api/v1/myswitzerland/destinations`
-      + `?language=en&page=${page}&hitsPerPage=${HITS_PER_PAGE}&facets=&expand=false&translate=true&stripHtml=true&top=false`;
-
-    let json;
+// Destination ids to list, per language: { en: [...], de: [...], ... }. One request per
+// language; the backend answers from its local copy of MySwitzerland's destinations.
+async function getDestinationIdsByLang() {
+  const byLang = {};
+  for (const lang of SUPPORTED_LANGS) {
+    const url = `${API_URL}/api/v1/myswitzerland/destinationids?language=${lang}&minDescription=${MIN_DESCRIPTION}`;
     try {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      json = await res.json();
+      const json = await res.json();
+      byLang[lang] = Array.isArray(json.data?.ids) ? json.data.ids : [];
     } catch (err) {
-      console.error(`[sitemap] Failed to fetch destinations page ${page} from ${API_URL}: ${err.message}. Falling back to ${ids.size} destination(s) collected so far.`);
-      break;
+      console.error(`[sitemap] Failed to fetch destination ids (${lang}) from ${API_URL}: ${err.message}.`);
+      byLang[lang] = [];
     }
-
-    const hits = json.data?.data ?? [];
-    hits.forEach(d => { if (d.identifier) ids.add(d.identifier); });
-
-    const totalPages = json.data?.meta?.page?.totalPages ?? 1;
-    if (page + 1 >= totalPages || hits.length === 0) break;
   }
 
-  if (ids.size === 0) {
-    console.warn(`[sitemap] No destination ids resolved — sitemap.xml will only list the static pages. Set SSR_API_URL if the backend is not reachable at ${API_URL}.`);
+  if (Object.values(byLang).every(ids => ids.length === 0)) {
+    console.warn(`[sitemap] No destination ids resolved — sitemap.xml will only list the static pages. Set SSR_API_URL if the backend is not reachable at ${API_URL}, and run the build after the first destination sync.`);
   }
 
-  return Array.from(ids);
+  return byLang;
 }
 
-function buildSitemap(destinationIds, tripSlugs) {
+function buildSitemap(destinationIdsByLang, tripSlugs) {
   // lastmod is only meaningful for the two static pages (a build genuinely just happened).
   // Destination-detail pages get no lastmod at all — the MySwitzerland API exposes no
   // per-destination modification date, and a faked/always-fresh value is worse than none:
@@ -92,10 +89,14 @@ function buildSitemap(destinationIds, tripSlugs) {
     { path: '', priority: '1.0', lastmod: buildDate },
     { path: '/destinations', priority: '0.8', lastmod: buildDate },
     ...practicalInfoSlugs.map(slug => ({ path: `/practical-info/${slug}`, priority: '0.6', lastmod: buildDate })),
-    ...destinationIds.map(id => ({ path: `/destinations/${id}`, priority: '0.6' })),
     ...tripSlugs.map(slug => ({ path: `/trips/${slug}`, priority: '0.6' })),
   ];
-  const entries = SUPPORTED_LANGS.flatMap(lang => pages.map(({ path, priority, lastmod }) => {
+  // Destinations are listed per language: whether one has a description can differ by language.
+  const pagesFor = lang => [
+    ...pages,
+    ...(destinationIdsByLang[lang] ?? []).map(id => ({ path: `/destinations/${id}`, priority: '0.6' })),
+  ];
+  const entries = SUPPORTED_LANGS.flatMap(lang => pagesFor(lang).map(({ path, priority, lastmod }) => {
     const lastmodTag = lastmod ? `<lastmod>${lastmod}</lastmod>` : '';
     return `  <url><loc>${SITE_URL}/${lang}${path}</loc>${lastmodTag}<priority>${priority}</priority></url>`;
   })).join('\n');
@@ -126,8 +127,8 @@ function buildRobots() {
   ].join('\n');
 }
 
-const [destinationIds, tripSlugs] = await Promise.all([getDestinationIds(), getTripSlugs()]);
+const [destinationIdsByLang, tripSlugs] = await Promise.all([getDestinationIdsByLang(), getTripSlugs()]);
 await mkdir(OUT_DIR, { recursive: true });
-await writeFile(join(OUT_DIR, 'sitemap.xml'), buildSitemap(destinationIds, tripSlugs), 'utf8');
+await writeFile(join(OUT_DIR, 'sitemap.xml'), buildSitemap(destinationIdsByLang, tripSlugs), 'utf8');
 await writeFile(join(OUT_DIR, 'robots.txt'), buildRobots(), 'utf8');
-console.log(`[sitemap] Wrote sitemap.xml (${destinationIds.length} destination(s), ${tripSlugs.length} trip(s)) and robots.txt to ${OUT_DIR}`);
+console.log(`[sitemap] Wrote sitemap.xml (${Object.values(destinationIdsByLang).reduce((n, ids) => n + ids.length, 0)} destination URL(s), ${tripSlugs.length} trip(s)) and robots.txt to ${OUT_DIR}`);

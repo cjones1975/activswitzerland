@@ -1,5 +1,7 @@
 # MySwitzerland Attractions — Local Mirror
 
+> The sync described in section 2 now lives in the shared engine `backend/src/utils/mirrorSync.js` (resumable, rate-limit backoff, one monthly run per night), added with the destinations mirror; see `mys-destinations-local-mirror-spec.md`. Behaviour for attractions is otherwise as described here.
+
 ## Overview
 
 Attractions use up most of the MySwitzerland quota (1 req/s, bursts of 10, **1,000 requests/day per key**; MySwitzerland confirmed by email that there are no higher quotas). The routes are already behind the Redis cache, but it rarely gets a hit. Every list query is a radius search around one destination (`geo.dist=lat,lon,meters`), and the cache key is the full URL. That gives ~4,150 destinations × 5 languages × page × radius slider × search text, so a crawler walking the sitemap misses on almost every page. One SSR destination render = 2 calls (destination + nearby attractions).
