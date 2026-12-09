@@ -6,7 +6,7 @@ MySwitzerland Destinations — Local Mirror (`context/features/mys-destinations-
 
 ## Status
 
-Specced, not implemented
+Implemented and tested, not committed or deployed
 
 ## Goals
 
@@ -2625,3 +2625,12 @@ Specced, not implemented
 - Design adds, beyond the attractions mirror: resumable runs, rate-limit backoff, one resource synced per night, and a live fallback while a language has no stored data (also added to attractions)
 - Full `en` list captured with the dev key (92 + 1 requests): local facet filtering equals live for cities (28) and parks (14), same order. Mountains differ by one: `top=false` hides 3 `topDestination` records from the unfiltered list but not from facet queries, so the sync fetches without `top`
 - Weighted Mongo text search prototyped on the captured list: top result matches live for 4 of 5 name queries; two gaps drive the design (multi-word queries must AND the words; names in other languages like "Luzern" need a `nameKey` lookup across languages for the AI tool)
+
+### 2026-12-09 — MySwitzerland Destinations Local Mirror Implemented
+
+- New: `models/MysDestination.js` (`mys_destinations`), `utils/destinationStore.js` (queries, facet parsing, cross-language name lookup), `utils/mysCommon.js` (shared helpers, `isMirrored`), `utils/mirrorSync.js` (generic engine replacing `attractionSync.js`), `scripts/syncDestinations.js`
+- Engine: resumable runs (progress saved after every page, continued within 3 days), `Too Many Requests` retried after a short wait while `Limit Exceeded` stops the run, empty resources run first and at most one monthly refresh per night
+- `controllers/myswitzerland.js`: destination list/search/detail and the new `/destinationids` read Mongo; list/search for destinations and attractions keep the live call until the first sync has finished; `routes`: `cacheUnlessMirrored` (Redis only before the first sync); AI `searchDestinationsByName` matches names in any language
+- `frontend/scripts/generate-sitemap.mjs`: per-language lists of destinations with a description of 200+ characters
+- Verified in throwaway containers, results in the spec's implementation notes. Found and fixed one bug (resume restarted later languages mid-way)
+- Deploy: the first start syncs destinations about 30 s after startup (408 requests on the production key); attractions are already synced

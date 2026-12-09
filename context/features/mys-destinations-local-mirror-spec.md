@@ -140,3 +140,31 @@ To do at implementation:
 - Empty-collection guard: with an empty database the list and search endpoints return live results; once synced they make no upstream call.
 - Sitemap: generated against the synced data it lists ~2,800 destination URLs, every one with a non-empty description in that language, and none of the 3,300 description-less destinations; an empty database yields the static-pages-only fallback with a warning.
 - Call log after deploy: no `/v1/destinations` lines except `via: "background"` and rare `/:id` fallbacks.
+
+---
+
+## Implementation notes (2026-12-09)
+
+Built as specified, with these details worth knowing:
+
+- **"Mirrored" means a finished sync, not stored documents.** The list/search endpoints, the `cacheUnlessMirrored` route middleware and the AI tools switch to the local copy only once `mys_sync_state.<resource>.lastSuccessAt` exists (`isMirrored` in `utils/mysCommon.js`, positive answer remembered for 10 minutes). The detail fallback stores single records before the first sync, so counting documents would have served a list of one. The same rule decides "never synced" for the scheduler. The attractions state document already written by the deployed sync has `lastSuccessAt`, so attractions stay local on deploy; destinations have no state yet and sync about 30 seconds after the first start.
+- **Redis stays in front of the live fallback.** Lists and search use `cacheUnlessMirrored(...)`: Redis while the resource has never synced, nothing once it has. Detail routes always keep Redis.
+- **Scheduler:** resources that never synced run first, one after the other; then at most one monthly refresh, and only if nothing was attempted in the last 20 hours (`checkMirrorSyncs`).
+- **Test hooks:** `MYS_SYNC_GAP_MS` (default 1100) and `MYS_SYNC_BACKOFF_MS` (default 5000) shorten the pacing for tests; production leaves them unset.
+- **`/destinations/:id`** always fetches with markup so the stored copy is complete, and strips it on the way out when `stripHtml=true`.
+- **Sitemap:** `generate-sitemap.mjs` calls `/destinationids?language=<l>&minDescription=200` per language. `SITEMAP_MIN_DESCRIPTION` overrides the threshold. `MAX_PAGES` stays for the trips fetch.
+- `>= 200` characters gives 566 English destinations on the captured list (the earlier estimate of 565 counted `> 200`).
+
+### Test results
+
+Run against throwaway containers: Mongo 7, a fake MySwitzerland replaying the captured real pages, the API from the `infra-backend` image with `src` mounted read-only. No live API calls.
+
+- Full destination sync, 5 languages: 410 requests (82 pages × 5), 20,380 documents, 3,885 usable `en` records; state cleared of progress afterwards.
+- Against the live captures: cities 28/28 and parks 13/14 and mountains 122/128 in the same order; every missing record is one without coordinates (the site hides those today) or the one top destination that the `top=false` capture lacks. The unfiltered list has 3,885 unique records, paging by 7 repeats nothing, page size is capped at 50, detail equals the live record, `stripHtml` removes tags, odd and repeated query parameters get normal answers.
+- Search: top result matches live for Zermatt, Interlaken, Zürich and St. Moritz; `St. Moritz` returns 21 hits (live 24, plain text search gave 166).
+- AI name lookup, with the German copies of two records renamed: `Luzern`, `luzern` → Lucerne – Lake Lucerne; `Genf` → Geneva; `Zürich`, `zurich` → Zurich; `Interlak` (prefix) → both Interlaken records; `Matterhorn glacier` (text) → 5 results; nonsense → none; zero upstream requests.
+- Sync engine, 6 pages per language: re-run leaves 1,500 documents; an id removed upstream is deleted in all languages; a collapsing upstream keeps old records in all 5 languages; a held lock skips with 0 requests; a quota 429 on `en` page 4 stops after 5 requests with progress saved, and the retry makes exactly 26 requests (2 + 4 × 6), ends with 1,500 documents and a single run id; a quota 429 in `de` resumes there (21 requests, none for `en`); `Too Many Requests` is retried (35 requests for 30 pages + 5 retries); a progress older than 3 days starts a full new run (30 requests).
+- Scheduler: 9 cases pass (never synced → both, destinations first; monthly → one resource per night; recent attempt blocks; 5 days old and out-of-window do nothing; failed last night is retried; an empty resource runs before a monthly one).
+- Fallback: before any sync, lists/search for both resources call the upstream; a stored detail record does not switch lists to local; after the syncs they answer locally with 0 upstream requests. Attraction detail: stored id local, deleted id one live call then stored.
+- Sitemap against the synced data: 2,830 destination URLs (566 × 5 on this data) plus the static pages; backend unreachable → warning and static pages only; `robots.txt` unchanged.
+- Bug found and fixed by the resume test: after finishing a language, the in-memory progress kept the old `nextPage`, so a resumed run started the other languages in the middle (700 documents instead of 1,500).

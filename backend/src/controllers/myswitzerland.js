@@ -2,7 +2,11 @@ import axios from 'axios';
 import ErrorResponse from '../utils/errorResponse.js';
 import asyncHandler from '../middleware/async.js';
 import { mysApiKey } from '../utils/mysApiKey.js';
-import { listAttractions, findAttraction, storeRecord } from '../utils/attractionStore.js';
+import { listAttractions, findAttraction, storeRecord, getCurrentSeason } from '../utils/attractionStore.js';
+import {
+  listDestinations, findDestination, listDestinationIds, presentDestination, storeRecord as storeDestination,
+} from '../utils/destinationStore.js';
+import { isMirrored, queryString } from '../utils/mysCommon.js';
 
 // MySwitzerland occasionally returns destinations/attractions with missing or
 // placeholder (0,0) coordinates. Anything depending on lat/lon downstream
@@ -57,7 +61,7 @@ const upstreamStatus = (error) => {
 // @desc    GET destinations
 // @route   GET /api/v1/destinations
 // @access  Public
-export const getDestinations = asyncHandler(async (req, res, next) => {
+const getDestinationsLive = asyncHandler(async (req, res, next) => {
   const config = {
     method: 'get',
     url: `${process.env.MYS_ENDPOINT}/v1/destinations/?lang=${req.query.language}&page=${req.query.page}&hitsPerPage=${req.query.hitsPerPage}&facet.filter=${encodeURIComponent(req.query.facets)}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}&top=${req.query.top}`,
@@ -113,12 +117,22 @@ export const getDestinationsByGeobBox = asyncHandler(async (req, res, next) => {
 // @desc    GET destination:id
 // @route   GET /api/v1/destination:id
 // @access  Public
+// Served from the local copy (utils/mirrorSync.js). Only a destination added since
+// the last sync calls MySwitzerland, and is then stored locally.
 export const getDestination = asyncHandler(async (req, res, next) => {
   const { id } = req.params;
+  const lang = queryString(req.query.language) || 'en';
+  const stripHtml = req.query.stripHtml === 'true';
 
+  const stored = await findDestination(id, lang);
+  if (stored) {
+    return res.status(200).json({ success: true, data: { data: presentDestination(stored, stripHtml) } });
+  }
+
+  // Always fetched with markup so the stored copy is complete; stripped on the way out if asked.
   const config = {
     method: 'get',
-    url: `${process.env.MYS_ENDPOINT}/v1/destinations/${id}?lang=${req.query.language}&expand=true&striphtml=${req.query.stripHtml}`,
+    url: `${process.env.MYS_ENDPOINT}/v1/destinations/${encodeURIComponent(id)}?lang=${encodeURIComponent(lang)}&expand=true&striphtml=false`,
     headers: {
       'x-api-key': mysApiKey(),
       accept: 'application/json'
@@ -130,6 +144,13 @@ export const getDestination = asyncHandler(async (req, res, next) => {
 
     if (!response.data) {
       return next(new ErrorResponse(`No destination data found for id ${id}`, 404));
+    }
+
+    const record = response.data.data;
+    if (record?.identifier) {
+      await storeDestination(record, lang, { syncRun: 'fallback' })
+        .catch((error) => console.error(`Storing destination ${id} failed: ${error.message}`));
+      response.data.data = presentDestination(record, stripHtml);
     }
 
     stripNonCompliantImagesFromResponse(response);
@@ -153,7 +174,7 @@ export const getDestination = asyncHandler(async (req, res, next) => {
 // @desc    GET destinations matching a free-text search query
 // @route   GET /api/v1/searchdestinations
 // @access  Public
-export const searchDestinations = asyncHandler(async (req, res, next) => {
+const searchDestinationsLive = asyncHandler(async (req, res, next) => {
   const config = {
     method: 'get',
     url: `${process.env.MYS_ENDPOINT}/v1/destinations/?lang=${req.query.language}&page=${req.query.page}&query=${encodeURIComponent(req.query.search)}&hitsPerPage=${req.query.hitsPerPage}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}`,
@@ -178,9 +199,16 @@ export const searchDestinations = asyncHandler(async (req, res, next) => {
   }
 });
 
-// Query values go into Mongo filters for attractions; only plain strings are
-// accepted (a repeated parameter arrives as an array).
-const queryString = (value) => (typeof value === 'string' ? value : undefined);
+// Whether the list/search endpoints can answer from the local copy yet. While a
+// resource has never finished a sync they keep calling MySwitzerland, so the site
+// still works during the first sync (or if it can't finish).
+const mirrored = async (resourceId) => {
+  try {
+    return await isMirrored(resourceId);
+  } catch {
+    return false;
+  }
+};
 
 const attractionQuery = (query) => ({
   lang: queryString(query.language) || 'en',
@@ -191,10 +219,53 @@ const attractionQuery = (query) => ({
   stripHtml: query.stripHtml === 'true',
 });
 
+// @desc    GET destinations
+// @route   GET /api/v1/destinations
+// @access  Public
+// From the local copy once a sync has finished, in MySwitzerland's order; the facet
+// filter ("placetypes:cities" or a bracketed list) matches any of its values.
+export const getDestinations = asyncHandler(async (req, res, next) => {
+  if (!(await mirrored('destinations'))) return getDestinationsLive(req, res, next);
+  const data = await listDestinations({
+    lang: queryString(req.query.language) || 'en',
+    page: queryString(req.query.page),
+    hitsPerPage: queryString(req.query.hitsPerPage),
+    facets: queryString(req.query.facets),
+    stripHtml: req.query.stripHtml === 'true',
+  });
+  res.status(200).json({ success: true, data });
+});
+
+// @desc    GET destinations matching a free-text search query
+// @route   GET /api/v1/searchdestinations
+// @access  Public
+export const searchDestinations = asyncHandler(async (req, res, next) => {
+  if (!(await mirrored('destinations'))) return searchDestinationsLive(req, res, next);
+  const data = await listDestinations({
+    lang: queryString(req.query.language) || 'en',
+    page: queryString(req.query.page),
+    hitsPerPage: queryString(req.query.hitsPerPage),
+    search: queryString(req.query.search),
+    stripHtml: req.query.stripHtml === 'true',
+  });
+  res.status(200).json({ success: true, data });
+});
+
+// @desc    GET ids of destinations that have a description (what the sitemap lists)
+// @route   GET /api/v1/destinationids
+// @access  Public
+export const getDestinationIds = asyncHandler(async (req, res) => {
+  const ids = await listDestinationIds({
+    lang: queryString(req.query.language) || 'en',
+    minDescription: queryString(req.query.minDescription),
+  });
+  res.status(200).json({ success: true, data: { ids } });
+});
+
 // @desc    GET attraction by id
 // @route   GET /api/v1/attractions/:id
 // @access  Public
-// Served from the local copy (utils/attractionSync.js). Only an attraction added
+// Served from the local copy (utils/mirrorSync.js). Only an attraction added
 // since the last sync calls MySwitzerland, and is then stored locally.
 export const getAttraction = asyncHandler(async (req, res, next) => {
   const { id } = req.params;
@@ -236,7 +307,8 @@ export const getAttraction = asyncHandler(async (req, res, next) => {
 // Served from the local copy, in MySwitzerland's response shape: geo.dist is a
 // radius search sorted by distance, filtered to the current season or the
 // Grand Tour, as the MySwitzerland query this replaces was.
-export const getAttractions = asyncHandler(async (req, res) => {
+export const getAttractions = asyncHandler(async (req, res, next) => {
+  if (!(await mirrored('attractions'))) return getAttractionsLive(req, res, next);
   const data = await listAttractions(attractionQuery(req.query));
   res.status(200).json({ success: true, data });
 });
@@ -246,7 +318,67 @@ export const getAttractions = asyncHandler(async (req, res) => {
 // @access  Public
 // Served from the local copy using MongoDB text search, so ranking can differ
 // slightly from MySwitzerland's own search.
-export const searchAttractions = asyncHandler(async (req, res) => {
+export const searchAttractions = asyncHandler(async (req, res, next) => {
+  if (!(await mirrored('attractions'))) return searchAttractionsLive(req, res, next);
   const data = await listAttractions({ ...attractionQuery(req.query), search: queryString(req.query.search) });
   res.status(200).json({ success: true, data });
+});
+
+// Season facet the live attraction calls send (same rule as the local filter): attractions
+// tagged for the current season, plus Grand Tour stops regardless of season.
+const seasonFacetParam = () => `&facet.filter=${encodeURIComponent(`[seasons:${getCurrentSeason()},geographicallocations:alonggrandtour]`)}`;
+
+// Live MySwitzerland calls, used until the first attraction sync has finished.
+const getAttractionsLive = asyncHandler(async (req, res, next) => {
+  const placeIdParam = req.query.placeId ? `&placeId=${encodeURIComponent(req.query.placeId)}` : '';
+  const geoDistParam = req.query['geo.dist'] ? `&geo.dist=${encodeURIComponent(req.query['geo.dist'])}` : '';
+  const config = {
+    method: 'get',
+    url: `${process.env.MYS_ENDPOINT}/v1/attractions/?lang=${req.query.language}&page=${req.query.page}&hitsPerPage=${req.query.hitsPerPage}${placeIdParam}${geoDistParam}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}${seasonFacetParam()}`,
+    headers: {
+      'x-api-key': mysApiKey(),
+      accept: 'application/json'
+    },
+  };
+  try {
+    let response = await axios(config);
+    if (!response.data) {
+      return next(new ErrorResponse(`No attraction data found`, 404));
+    }
+    stripInvalidGeo(response);
+    stripNonCompliantImagesFromResponse(response);
+    res.status(200).json({ success: true, data: response.data });
+  } catch (error) {
+    console.error(error);
+    next(
+      new ErrorResponse(`An error occurred during the request: ${error}`, upstreamStatus(error))
+    );
+  }
+});
+
+const searchAttractionsLive = asyncHandler(async (req, res, next) => {
+  const placeIdParam = req.query.placeId ? `&placeId=${encodeURIComponent(req.query.placeId)}` : '';
+  const geoDistParam = req.query['geo.dist'] ? `&geo.dist=${encodeURIComponent(req.query['geo.dist'])}` : '';
+  const config = {
+    method: 'get',
+    url: `${process.env.MYS_ENDPOINT}/v1/attractions/?lang=${req.query.language}&page=${req.query.page}&query=${encodeURIComponent(req.query.search)}&hitsPerPage=${req.query.hitsPerPage}${placeIdParam}${geoDistParam}&facets.translate=${req.query.translate}&expand=true&striphtml=${req.query.stripHtml}${seasonFacetParam()}`,
+    headers: {
+      'x-api-key': mysApiKey(),
+      accept: 'application/json'
+    },
+  };
+  try {
+    let response = await axios(config);
+    if (!response.data) {
+      return next(new ErrorResponse(`No attraction data found`, 404));
+    }
+    stripInvalidGeo(response);
+    stripNonCompliantImagesFromResponse(response);
+    res.status(200).json({ success: true, data: response.data });
+  } catch (error) {
+    console.error(error);
+    next(
+      new ErrorResponse(`An error occurred during the request: ${error}`, upstreamStatus(error))
+    );
+  }
 });

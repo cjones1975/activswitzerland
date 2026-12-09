@@ -1,38 +1,12 @@
 import MysAttraction from '../models/MysAttraction.js';
+import {
+  MAX_HITS_PER_PAGE, EARTH_RADIUS_M, stripTags, validCoordinates, classificationValues, textLangFor, toInt,
+} from './mysCommon.js';
 
 // Reads and writes the local attraction copy (models/MysAttraction.js). The
 // queries reproduce what MySwitzerland's /v1/attractions returns for the same
 // parameters; checked against the live API for Zermatt and Luzern, see
 // context/features/mys-attractions-local-mirror-spec.md.
-
-export const SYNC_LANGS = ['en', 'de', 'fr', 'it', 'es'];
-export const MAX_HITS_PER_PAGE = 50;
-
-// MongoDB text-search language per site language, so each language is
-// stemmed with its own rules.
-const TEXT_LANG = { en: 'english', de: 'german', fr: 'french', it: 'italian', es: 'spanish' };
-const textLangFor = (lang) => TEXT_LANG[lang] ?? 'none';
-
-// Earth radius MongoDB uses for spherical geometry, to turn metres into radians.
-const EARTH_RADIUS_M = 6378100;
-
-const stripTags = (value) => (typeof value === 'string'
-  ? value.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
-  : value);
-
-// Same rule as the controller's hasValidGeo: missing or 0,0 coordinates don't count.
-const validCoordinates = (record) => {
-  const lat = Number(record?.geo?.latitude);
-  const lon = Number(record?.geo?.longitude);
-  if (Number.isNaN(lat) || Number.isNaN(lon) || lat === 0 || lon === 0) return null;
-  return [lon, lat];
-};
-
-const classificationValues = (record, name) => (Array.isArray(record?.classification) ? record.classification : [])
-  .filter((c) => c?.name === name)
-  .flatMap((c) => (Array.isArray(c.values) ? c.values : []))
-  .map((v) => v?.name)
-  .filter(Boolean);
 
 // The update that stores one MySwitzerland record. Used by the sync and by the
 // /attractions/:id live fallback.
@@ -87,11 +61,6 @@ export const parseGeoDist = (value) => {
   const [lat, lon, meters] = value.split(',').map(Number);
   if ([lat, lon, meters].some((n) => !Number.isFinite(n)) || meters <= 0) return null;
   return { lat, lon, meters };
-};
-
-const toInt = (value, fallback) => {
-  const n = Number.parseInt(value, 10);
-  return Number.isFinite(n) ? n : fallback;
 };
 
 const present = (record, stripHtml) => (stripHtml

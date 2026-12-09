@@ -1,5 +1,6 @@
 import 'colors';
 import redisClient from './redis.js';
+import { isMirrored } from '../utils/mysCommon.js';
 
 export const ONE_DAY_SECONDS = 60 * 60 * 24;
 
@@ -107,4 +108,19 @@ export const cacheResponse = (ttl = ONE_DAY_SECONDS) => async (req, res, next) =
   };
 
   next();
+};
+
+// Redis only while the resource has no local copy yet. Once a sync has finished the
+// endpoint answers from Mongo, and Redis would only delay a refresh by up to a day.
+export const cacheUnlessMirrored = (resourceId, ttl) => {
+  const cached = cacheResponse(ttl);
+  return async (req, res, next) => {
+    let mirrored = false;
+    try {
+      mirrored = await isMirrored(resourceId);
+    } catch {
+      // Mongo unreachable: fall back to the cache path.
+    }
+    return mirrored ? next() : cached(req, res, next);
+  };
 };
